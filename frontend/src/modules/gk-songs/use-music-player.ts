@@ -1,23 +1,28 @@
 "use client";
 
 /**
- * useMusicPlayer — Singleton HTML5 audio player hook for the Songs experience.
+ * useMusicPlayer — Enhanced singleton HTML5 audio player hook for Kalpavriksha Module 03.
  *
- * Design decisions:
- * - One HTMLAudioElement is created per hook instance (the Songs component).
- *   The component is never duplicated in the routing model so this is safe.
- * - Audio is cleaned up on component unmount.
- * - No autoplay — requires explicit user gesture.
- * - Playback speed, seek, volume, repeat, shuffle are all supported.
- * - Song completion triggers XP award exactly once per song (via callback).
+ * Capabilities:
+ * - Single HTMLAudioElement lifecycle, avoiding memory leaks and multiple overlapping audios.
+ * - Source of truth: HTMLAudioElement.currentTime synced via timeupdate and seeked events.
+ * - Supports both local audio (/audio/patriotic-songs/...) and verified remote HTTPS MP3/OGG streams.
+ * - Handles URI-encoding for local file names with special characters and spaces.
+ * - Direct in-page web audio playback — no external redirection or popups.
+ * - Comprehensive state: idle, loading, buffering, playing, paused, completed, error, unavailable.
+ * - Network retry and error recovery.
+ * - Line-level and section seek/repeat helpers.
+ * - Volume, mute, speed (0.75x, 1x, 1.25x, 1.5x), repeat, shuffle.
+ * - XP award on song completion exactly once per song.
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { SongEntry } from "./songs-data";
+import type { LyricLine, SongEntry } from "./songs-data";
 
 export type PlayerStatus =
   | "idle"
   | "loading"
+  | "buffering"
   | "playing"
   | "paused"
   | "completed"
@@ -35,6 +40,9 @@ export type PlayerState = {
   repeat: boolean;
   shuffle: boolean;
   error: string | null;
+  isBuffering: boolean;
+  isRemote: boolean;
+  canPlay: boolean;
 };
 
 const INITIAL: PlayerState = {
@@ -48,6 +56,9 @@ const INITIAL: PlayerState = {
   repeat: false,
   shuffle: false,
   error: null,
+  isBuffering: false,
+  isRemote: false,
+  canPlay: false,
 };
 
 export type UseMusicPlayer = {
@@ -57,6 +68,9 @@ export type UseMusicPlayer = {
   pause: () => void;
   togglePlay: () => void;
   seek: (seconds: number) => void;
+  seekToLine: (line: LyricLine) => void;
+  restart: () => void;
+  retry: () => void;
   setVolume: (v: number) => void;
   toggleMute: () => void;
   setSpeed: (s: number) => void;
@@ -72,21 +86,28 @@ export function useMusicPlayer(
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [state, setState] = useState<PlayerState>(INITIAL);
   const completedRef = useRef<Set<string>>(new Set());
+  const currentSongRef = useRef<SongEntry | null>(null);
 
   // Initialise the audio element once on mount
   useEffect(() => {
     const audio = new Audio();
-    audio.preload = "metadata";
+    audio.preload = "auto";
     audioRef.current = audio;
 
     const handleTimeUpdate = () => {
-      setState((prev) => ({ ...prev, currentTime: audio.currentTime }));
+      setState((prev) => ({
+        ...prev,
+        currentTime: audio.currentTime,
+        isBuffering: false,
+      }));
     };
+
     const handleDurationChange = () => {
-      if (isFinite(audio.duration)) {
+      if (isFinite(audio.duration) && audio.duration > 0) {
         setState((prev) => ({ ...prev, duration: audio.duration }));
       }
     };
+
     const handleEnded = () => {
       setState((prev) => {
         if (prev.repeat) {
@@ -94,16 +115,15 @@ export function useMusicPlayer(
           audio.play().catch(() => {});
           return { ...prev, currentTime: 0, status: "playing" };
         }
-        return { ...prev, status: "completed" };
+        return { ...prev, status: "completed", isBuffering: false };
       });
-      // Fire completion callback once per song
-      setState((prev) => {
-        if (prev.songId && !completedRef.current.has(prev.songId)) {
-          completedRef.current.add(prev.songId);
-          onComplete(prev.songId);
-        }
-        return prev;
-      });
+
+      // Fire completion callback once per song for XP award
+      if (currentSongRef.current?.id && !completedRef.current.has(currentSongRef.current.id)) {
+        completedRef.current.add(currentSongRef.current.id);
+        onComplete(currentSongRef.current.id);
+      }
+
       // Advance to next song unless repeat is on
       setState((prev) => {
         if (!prev.repeat) {
@@ -112,34 +132,91 @@ export function useMusicPlayer(
         return prev;
       });
     };
+
     const handleCanPlay = () => {
-      setState((prev) =>
-        prev.status === "loading" ? { ...prev, status: "paused" } : prev,
-      );
+      setState((prev) => ({
+        ...prev,
+        canPlay: true,
+        isBuffering: false,
+        status: prev.status === "loading" ? "paused" : prev.status,
+      }));
     };
+
+    const handleCanPlayThrough = () => {
+      setState((prev) => ({
+        ...prev,
+        canPlay: true,
+        isBuffering: false,
+      }));
+    };
+
     const handleError = () => {
+      const err = audio.error;
+      let message = "Audio recording could not be loaded. Click Retry to try again.";
+      if (err) {
+        if (err.code === MediaError.MEDIA_ERR_NETWORK) {
+          message = "Network error loading audio stream. Please check connection and retry.";
+        } else if (err.code === MediaError.MEDIA_ERR_DECODE) {
+          message = "Audio decoding failed for this format.";
+        } else if (err.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) {
+          message = "Audio file format or host is not accessible directly.";
+        }
+      }
       setState((prev) => ({
         ...prev,
         status: "error",
-        error: "Audio failed to load. Please try again.",
+        error: message,
+        isBuffering: false,
       }));
     };
+
     const handleWaiting = () => {
-      setState((prev) =>
-        prev.status === "playing" ? { ...prev, status: "loading" } : prev,
-      );
+      setState((prev) => ({
+        ...prev,
+        isBuffering: true,
+        status: prev.status === "playing" ? "buffering" : prev.status,
+      }));
     };
+
+    const handleStalled = () => {
+      setState((prev) => ({
+        ...prev,
+        isBuffering: true,
+      }));
+    };
+
     const handlePlaying = () => {
-      setState((prev) => ({ ...prev, status: "playing" }));
+      setState((prev) => ({
+        ...prev,
+        status: "playing",
+        isBuffering: false,
+        error: null,
+      }));
+    };
+
+    const handlePause = () => {
+      setState((prev) => (prev.status === "playing" ? { ...prev, status: "paused" } : prev));
+    };
+
+    const handleSeeked = () => {
+      setState((prev) => ({
+        ...prev,
+        currentTime: audio.currentTime,
+        isBuffering: false,
+      }));
     };
 
     audio.addEventListener("timeupdate", handleTimeUpdate);
     audio.addEventListener("durationchange", handleDurationChange);
     audio.addEventListener("ended", handleEnded);
     audio.addEventListener("canplay", handleCanPlay);
+    audio.addEventListener("canplaythrough", handleCanPlayThrough);
     audio.addEventListener("error", handleError);
     audio.addEventListener("waiting", handleWaiting);
+    audio.addEventListener("stalled", handleStalled);
     audio.addEventListener("playing", handlePlaying);
+    audio.addEventListener("pause", handlePause);
+    audio.addEventListener("seeked", handleSeeked);
 
     return () => {
       audio.pause();
@@ -148,18 +225,25 @@ export function useMusicPlayer(
       audio.removeEventListener("durationchange", handleDurationChange);
       audio.removeEventListener("ended", handleEnded);
       audio.removeEventListener("canplay", handleCanPlay);
+      audio.removeEventListener("canplaythrough", handleCanPlayThrough);
       audio.removeEventListener("error", handleError);
       audio.removeEventListener("waiting", handleWaiting);
+      audio.removeEventListener("stalled", handleStalled);
       audio.removeEventListener("playing", handlePlaying);
+      audio.removeEventListener("pause", handlePause);
+      audio.removeEventListener("seeked", handleSeeked);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [onComplete, onNext]);
 
   const load = useCallback((song: SongEntry) => {
     const audio = audioRef.current;
     if (!audio) return;
 
+    currentSongRef.current = song;
+
     if (!song.audioSrc) {
+      audio.pause();
+      audio.src = "";
       setState((prev) => ({
         ...prev,
         songId: song.id,
@@ -167,13 +251,24 @@ export function useMusicPlayer(
         currentTime: 0,
         duration: song.audioDuration ?? 0,
         error: null,
+        isBuffering: false,
+        isRemote: false,
+        canPlay: false,
       }));
       return;
     }
 
+    const isRemote = song.audioSrc.startsWith("http://") || song.audioSrc.startsWith("https://");
+    const safeSrc = isRemote ? song.audioSrc : encodeURI(song.audioSrc);
+
     audio.pause();
-    audio.src = song.audioSrc;
+    audio.currentTime = 0;
+    audio.playbackRate = state.speed;
+    audio.loop = state.repeat;
+    audio.volume = state.muted ? 0 : state.volume;
+    audio.src = safeSrc;
     audio.load();
+
     setState((prev) => ({
       ...prev,
       songId: song.id,
@@ -181,37 +276,48 @@ export function useMusicPlayer(
       currentTime: 0,
       duration: song.audioDuration ?? 0,
       error: null,
+      isBuffering: true,
+      isRemote,
+      canPlay: false,
     }));
-  }, []);
+  }, [state.speed, state.repeat, state.muted, state.volume]);
 
   const play = useCallback(() => {
     const audio = audioRef.current;
     if (!audio || !audio.src) return;
-    audio.play().catch(() => {
-      setState((prev) => ({ ...prev, status: "error", error: "Playback blocked." }));
+    audio.play().catch((err) => {
+      // Browsers restrict autoplay if user has not interacted
+      if (err.name === "NotAllowedError") {
+        setState((prev) => ({ ...prev, status: "paused" }));
+      } else {
+        setState((prev) => ({
+          ...prev,
+          status: "error",
+          error: "Playback could not start. Please click play or retry.",
+        }));
+      }
     });
-    setState((prev) => ({ ...prev, status: "playing" }));
   }, []);
 
   const pause = useCallback(() => {
     audioRef.current?.pause();
-    setState((prev) => ({ ...prev, status: "paused" }));
+    setState((prev) => ({ ...prev, status: "paused", isBuffering: false }));
   }, []);
 
   const togglePlay = useCallback(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+
     setState((prev) => {
       if (prev.status === "playing") {
-        audioRef.current?.pause();
+        audio.pause();
         return { ...prev, status: "paused" };
-      } else if (prev.status === "paused" || prev.status === "loading") {
-        audioRef.current?.play().catch(() => {});
+      } else if (prev.status === "paused" || prev.status === "loading" || prev.status === "buffering") {
+        audio.play().catch(() => {});
         return { ...prev, status: "playing" };
       } else if (prev.status === "completed") {
-        const audio = audioRef.current;
-        if (audio) {
-          audio.currentTime = 0;
-          audio.play().catch(() => {});
-        }
+        audio.currentTime = 0;
+        audio.play().catch(() => {});
         return { ...prev, currentTime: 0, status: "playing" };
       }
       return prev;
@@ -221,9 +327,39 @@ export function useMusicPlayer(
   const seek = useCallback((seconds: number) => {
     const audio = audioRef.current;
     if (!audio) return;
-    audio.currentTime = Math.max(0, Math.min(seconds, audio.duration || 0));
-    setState((prev) => ({ ...prev, currentTime: audio.currentTime }));
+    const target = Math.max(0, Math.min(seconds, audio.duration || state.duration || 0));
+    audio.currentTime = target;
+    setState((prev) => ({ ...prev, currentTime: target }));
+  }, [state.duration]);
+
+  const seekToLine = useCallback(
+    (line: LyricLine) => {
+      if (line.start !== null) {
+        seek(line.start);
+        // If paused, start playing from this line
+        const audio = audioRef.current;
+        if (audio && audio.paused && state.status !== "unavailable") {
+          audio.play().catch(() => {});
+        }
+      }
+    },
+    [seek, state.status],
+  );
+
+  const restart = useCallback(() => {
+    const audio = audioRef.current;
+    if (audio) {
+      audio.currentTime = 0;
+      audio.play().catch(() => {});
+      setState((prev) => ({ ...prev, currentTime: 0, status: "playing" }));
+    }
   }, []);
+
+  const retry = useCallback(() => {
+    if (currentSongRef.current) {
+      load(currentSongRef.current);
+    }
+  }, [load]);
 
   const setVolume = useCallback((v: number) => {
     const clamped = Math.max(0, Math.min(1, v));
@@ -234,7 +370,9 @@ export function useMusicPlayer(
   const toggleMute = useCallback(() => {
     setState((prev) => {
       const muted = !prev.muted;
-      if (audioRef.current) audioRef.current.muted = muted;
+      if (audioRef.current) {
+        audioRef.current.volume = muted ? 0 : prev.volume;
+      }
       return { ...prev, muted };
     });
   }, []);
@@ -262,7 +400,7 @@ export function useMusicPlayer(
       audio.pause();
       audio.currentTime = 0;
     }
-    setState((prev) => ({ ...prev, status: "idle", currentTime: 0 }));
+    setState((prev) => ({ ...prev, status: "idle", currentTime: 0, isBuffering: false }));
   }, []);
 
   return {
@@ -272,6 +410,9 @@ export function useMusicPlayer(
     pause,
     togglePlay,
     seek,
+    seekToLine,
+    restart,
+    retry,
     setVolume,
     toggleMute,
     setSpeed,
@@ -282,10 +423,9 @@ export function useMusicPlayer(
 }
 
 /** Format seconds to MM:SS */
-export function fmtTime(seconds: number): string {
-  if (!isFinite(seconds) || seconds < 0) return "0:00";
+export function fmtTime(seconds: number | null | undefined): string {
+  if (typeof seconds !== "number" || !isFinite(seconds) || seconds < 0) return "0:00";
   const m = Math.floor(seconds / 60);
   const s = Math.floor(seconds % 60);
   return `${m}:${s.toString().padStart(2, "0")}`;
 }
-

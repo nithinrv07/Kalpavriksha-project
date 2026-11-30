@@ -27,3 +27,14 @@ This educational platform enforces strict adherence to intellectual property law
 - **Clock**: Browser `HTMLAudioElement.currentTime` acts as the single source of truth for synchronization across circular progress rings, horizontal timeline bars, and karaoke lyrics.
 - **Fallbacks**: For entries where `audioSrc === null`, the user interface displays full interactive lyrics, educational descriptions, vocabulary definitions, and historical context without crashing or generating fake speech.
 
+
+---
+
+## 3. Catalogue Update (2026-11-30)
+
+- **Sare Jahan Se Achha (instrumental)** — `sare-jahan-se-achha-instrumental.ogg` (OGG Vorbis, 29.76 s).
+  Source: Wikimedia Commons, file `Sare_Jahan_Se_Acha_-_Music.ogg`, uploaded by Mvkulkarni23.
+  Licence: Creative Commons Attribution-ShareAlike 3.0. Bundled locally so playback no longer depends on an external host.
+  The recording is instrumental, so lyrics are shown in read-along mode without timestamps.
+- All 11 visible songs were validated in Chrome (loaded, decoded, playback advanced).
+- Songs without a recording (lyrics-only) are hidden from the Songs UI until a licensed recording is added.
